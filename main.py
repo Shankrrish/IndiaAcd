@@ -13,6 +13,8 @@ import pandas as pd
 
 from subtasks.config import (
     DEFAULT_EXCEL_PATH,
+    DEFAULT_HEADLESS,
+    DEFAULT_IGNORE_COMPLETION,
     LOGS_DIR,
     LOOP_POLL_SECONDS,
     MAX_CONCURRENT_SESSIONS,
@@ -57,7 +59,21 @@ def setup_logging() -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="IndiaAcdBot - III India Academy Timer Automation")
     parser.add_argument("--excel", default=DEFAULT_EXCEL_PATH, help="Path to UserInput.xlsx")
-    parser.add_argument("--headless", action="store_true", help="Run Chrome in headless mode")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--visible",
+        dest="headless",
+        action="store_false",
+        help="Run with visible Chrome windows (default)",
+    )
+    mode_group.add_argument(
+        "--background",
+        "--headless",
+        dest="headless",
+        action="store_true",
+        help="Run Chrome in background headless mode",
+    )
+    parser.set_defaults(headless=DEFAULT_HEADLESS, ignore_completion=DEFAULT_IGNORE_COMPLETION)
     parser.add_argument(
         "--refresh-interval",
         type=int,
@@ -75,6 +91,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=MAX_CONCURRENT_SESSIONS,
         help="Maximum concurrent Chrome sessions (default: 10)",
+    )
+    parser.add_argument(
+        "--ignore-completion",
+        action="store_true",
+        help="Keep refreshing even when Time Spent >= Required Hours",
     )
     return parser.parse_args()
 
@@ -133,6 +154,7 @@ def main() -> None:
             refresh_interval=args.refresh_interval,
             poll_seconds=args.poll_seconds,
             max_concurrent=args.max_sessions,
+            ignore_completion=args.ignore_completion,
         )
 
     except KeyboardInterrupt:

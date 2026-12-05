@@ -17,7 +17,7 @@ EXE_NAME = "IndiaAcdBot"
 
 def verify_environment() -> None:
     """Ensure required source files are present before building."""
-    for rel in ("main.py", "requirements.txt", ".env.example"):
+    for rel in ("main.py", "requirements.txt", ".env.example", "config.txt"):
         path = os.path.join(PROJECT_ROOT, rel)
         if not os.path.exists(path):
             raise FileNotFoundError(f"Missing required file: {path}")
@@ -62,6 +62,7 @@ def create_client_package() -> None:
 
     # Always generate a fresh blank template so local credentials never leak into Client_Package
     create_blank_template(os.path.join(PACKAGE_DIR, "UserInput.xlsx"))
+    shutil.copy2(os.path.join(PROJECT_ROOT, "config.txt"), os.path.join(PACKAGE_DIR, "config.txt"))
     shutil.copy2(os.path.join(PROJECT_ROOT, ".env.example"), os.path.join(PACKAGE_DIR, ".env.example"))
 
     os.makedirs(os.path.join(PACKAGE_DIR, "Logs"), exist_ok=True)
@@ -79,13 +80,14 @@ def create_client_package() -> None:
 
 Instructions:
 1. Open 'UserInput.xlsx' (Sheet1) and fill in candidate Username and Password columns.
-2. Double-click '{EXE_NAME}.exe' or run 'run.bat' (pass '--headless' for background mode).
-3. The bot will automatically:
+2. (Optional) Edit 'config.txt' to set MODE (visible/background), IGNORE_COMPLETION, intervals, or retries.
+3. Double-click '{EXE_NAME}.exe' or run 'run.bat' (CLI flags override config.txt).
+4. The bot will automatically:
    - Log candidates into https://iiiindia.in/login/index.php (with automatic retries on failure)
    - Keep active sessions on /my and click REFRESH TIMER every 2 minutes
    - Update 'UserInput.xlsx' and generate live 'UserInput_ExecutionStatus.html'
    - Click portal LOGOUT, archive Completed candidates, and delete completed Chrome session folders
-4. Logs and failure screenshots are stored in 'Logs' and 'screenshots'.
+5. Logs and failure screenshots are stored in 'Logs' and 'screenshots'.
 
 To Stop:
 Press Ctrl+C in the console window so active sessions log out cleanly.

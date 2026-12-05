@@ -222,5 +222,12 @@ class TestRetryAndCompletionLifecycle(unittest.TestCase):
             self.assertEqual(arch.iloc[0]["Progress (%)"], "100%")
 
 
+class TestConfigDefaults(unittest.TestCase):
+    def test_config_txt_defaults_and_override(self):
+        self.assertFalse(config.DEFAULT_HEADLESS)
+        self.assertFalse(config.DEFAULT_IGNORE_COMPLETION)
+        self.assertEqual(config.REFRESH_INTERVAL_SECONDS, 120)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -320,10 +320,9 @@ def perform_login(driver, username: str, password: str) -> tuple[str, str]:
 
 
 def _wait_for_dashboard_metrics(driver) -> None:
-    """Wait for Moodle Course overview or III Timer content to finish rendering."""
+    """Wait for Moodle Course overview AJAX block (Required hours) to finish rendering."""
     WebDriverWait(driver, DEFAULT_PAGE_TIMEOUT).until(
         lambda d: "required hours" in (d.page_source or "").lower()
-        or "already spent" in (d.page_source or "").lower()
         or len(d.find_elements(By.CSS_SELECTOR, "p.dashhourclass")) > 0
     )
 

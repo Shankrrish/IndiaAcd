@@ -84,6 +84,7 @@ def initialize_session(
     headless: bool = False,
     retry_delay: int = RETRY_DELAY_SECONDS,
     max_retries: int = MAX_LOGIN_RETRIES,
+    ignore_completion: bool = False,
 ) -> dict | None:
     """Open Chrome, authenticate candidate, and inspect Dashboard Course Overview."""
     username = str(user_row["Username"]).strip()
@@ -112,7 +113,7 @@ def initialize_session(
             )
 
         report_kwargs = _metrics_to_report_kwargs(metrics)
-        if metrics["completed"]:
+        if metrics["completed"] and not ignore_completion:
             logger.info(
                 "[Monitor] %s already meets Required Hours (%s / %s). Logging out and archiving.",
                 username,
@@ -178,6 +179,7 @@ def run_monitor_loop(
     max_concurrent: int = MAX_CONCURRENT_SESSIONS,
     retry_delay: int = RETRY_DELAY_SECONDS,
     max_retries: int = MAX_LOGIN_RETRIES,
+    ignore_completion: bool = False,
 ) -> list:
     """
     Maintain concurrent Chrome sessions, click REFRESH TIMER every 2 minutes per user,
@@ -206,6 +208,7 @@ def run_monitor_loop(
                 headless=headless,
                 retry_delay=retry_delay,
                 max_retries=max_retries,
+                ignore_completion=ignore_completion,
             )
             if result and result.get("retry_pending"):
                 retry_queue.append(result)
@@ -221,6 +224,7 @@ def run_monitor_loop(
                 headless=headless,
                 retry_delay=retry_delay,
                 max_retries=max_retries,
+                ignore_completion=ignore_completion,
             )
             if result and result.get("retry_pending"):
                 retry_queue.append(result)
@@ -283,7 +287,7 @@ def run_monitor_loop(
                     take_screenshot(driver, username, "refresh_parse_missing")
                     continue
 
-                if metrics["completed"]:
+                if metrics["completed"] and not ignore_completion:
                     _complete_session(active_sessions, idx, session, reporter, metrics)
                 else:
                     report_kwargs = _metrics_to_report_kwargs(metrics)

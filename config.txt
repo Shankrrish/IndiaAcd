@@ -1,0 +1,26 @@
+# IndiaAcdBot Configuration File
+# Edit these values before running IndiaAcdBot.exe or main.py.
+# Command-line flags (--visible, --background, --ignore-completion) override these defaults.
+
+# Browser mode: visible (shows Chrome windows) or background (headless)
+MODE=visible
+
+# Keep refreshing even after Time Spent >= Required Hours (true/false)
+IGNORE_COMPLETION=false
+
+# Timing & intervals (in seconds)
+REFRESH_INTERVAL_SECONDS=120
+LOOP_POLL_SECONDS=10
+DEFAULT_PAGE_TIMEOUT=30
+DEFAULT_IMPLICIT_WAIT=5
+
+# Login / session recovery retries & concurrency
+MAX_LOGIN_RETRIES=3
+RETRY_DELAY_SECONDS=15
+MAX_CONCURRENT_SESSIONS=10
+
+# Portal URL
+INDIAACD_BASE_URL=https://iiiindia.in
+
+# Optional Excel path override (leave blank to use UserInput.xlsx in the app folder)
+EXCEL_INPUT_PATH=
