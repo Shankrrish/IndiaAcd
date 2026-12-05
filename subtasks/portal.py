@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import time
 
 from selenium import webdriver
@@ -20,6 +21,7 @@ from selenium.common.exceptions import (
     WebDriverException,
 )
 from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -87,7 +89,11 @@ def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
     os.makedirs(session_dir, exist_ok=True)
     options.add_argument(f"user-data-dir={session_dir}")
 
-    driver = webdriver.Chrome(options=options)
+    service = ChromeService()
+    if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        service.creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    driver = webdriver.Chrome(service=service, options=options)
     driver.set_page_load_timeout(DEFAULT_PAGE_TIMEOUT)
     driver.implicitly_wait(DEFAULT_IMPLICIT_WAIT)
     return driver
