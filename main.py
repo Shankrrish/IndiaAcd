@@ -4,6 +4,7 @@ Reads UserInput.xlsx, maintains per-user Chrome sessions, clicks REFRESH TIMER e
 2 minutes until Required Hours are met, logs out cleanly, and deletes completed sessions.
 """
 import argparse
+import contextlib
 import ctypes
 import logging
 import os
@@ -130,7 +131,17 @@ def main() -> None:
         raw_df = pd.read_excel(args.excel, sheet_name="Sheet1", engine="openpyxl")
         df = clean_candidate_frame(raw_df)
         if df.empty:
-            logger.warning("No candidates found in Sheet1 of UserInput.xlsx.")
+            arch_count = 0
+            with contextlib.suppress(Exception):
+                arch_df = clean_candidate_frame(pd.read_excel(args.excel, sheet_name="Archive", engine="openpyxl"))
+                arch_count = len(arch_df)
+            if arch_count:
+                logger.warning(
+                    "No candidates found in Sheet1 of UserInput.xlsx (%d in Archive — move rows to Sheet1 to run them).",
+                    arch_count,
+                )
+            else:
+                logger.warning("No candidates found in Sheet1 of UserInput.xlsx.")
             return
 
         eligible = []
