@@ -17,6 +17,7 @@ from .portal import (
     create_driver,
     delete_user_session,
     is_logged_out,
+    kill_session_browsers,
     perform_clean_logout,
     perform_login,
     read_dashboard_timer,
@@ -344,6 +345,13 @@ def graceful_shutdown(active_sessions: list) -> None:
             perform_clean_logout(drv, timeout=2)
         with contextlib.suppress(Exception, KeyboardInterrupt):
             _safe_quit(drv)
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            proc = getattr(getattr(drv, "service", None), "process", None)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+
+    with contextlib.suppress(Exception, KeyboardInterrupt):
+        kill_session_browsers()
 
     active_sessions.clear()
     _OPEN_DRIVERS.clear()

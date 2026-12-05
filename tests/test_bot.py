@@ -1,4 +1,5 @@
 """Unit tests for IndiaAcdBot parsing, retry/session cleanup, and Excel/HTML reporting."""
+import json
 import os
 import tempfile
 import unittest
@@ -232,6 +233,38 @@ class TestConfigDefaults(unittest.TestCase):
         self.assertFalse(config.DEFAULT_HEADLESS)
         self.assertFalse(config.DEFAULT_IGNORE_COMPLETION)
         self.assertEqual(config.REFRESH_INTERVAL_SECONDS, 120)
+
+
+class TestCrashRestoreAndShutdown(unittest.TestCase):
+    def test_clear_crash_restore_flag_updates_preferences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            default_dir = os.path.join(tmp, "Default")
+            os.makedirs(default_dir, exist_ok=True)
+            prefs_path = os.path.join(default_dir, "Preferences")
+            with open(prefs_path, "w", encoding="utf-8") as fh:
+                json.dump({"profile": {"exit_type": "Crashed", "exited_cleanly": False}}, fh)
+
+            portal._clear_crash_restore_flag(tmp)
+            with open(prefs_path, encoding="utf-8") as fh:
+                updated = json.load(fh)
+            self.assertEqual(updated["profile"]["exit_type"], "Normal")
+            self.assertTrue(updated["profile"]["exited_cleanly"])
+
+    def test_graceful_shutdown_calls_logout_quit_and_session_kill(self):
+        mock_driver = MagicMock()
+        mock_driver.service.process.poll.return_value = None
+        sessions = [{"driver": mock_driver, "username": "u@example.com"}]
+        with (
+            patch("subtasks.monitor.perform_clean_logout", return_value=True) as mock_logout,
+            patch("subtasks.monitor.kill_session_browsers") as mock_kill,
+        ):
+            monitor.graceful_shutdown(sessions)
+
+        mock_logout.assert_called_once_with(mock_driver, timeout=2)
+        mock_driver.quit.assert_called_once()
+        mock_driver.service.process.kill.assert_called_once()
+        mock_kill.assert_called_once()
+        self.assertEqual(sessions, [])
 
 
 if __name__ == "__main__":

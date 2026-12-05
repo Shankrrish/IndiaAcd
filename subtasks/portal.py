@@ -5,11 +5,13 @@ and session directory cleanup. Never writes to Excel directly.
 """
 import contextlib
 import html as html_lib
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 from selenium import webdriver
@@ -70,6 +72,42 @@ def delete_user_session(username: str, retries: int = 3, delay: float = 0.5) -> 
     return False
 
 
+def _clear_crash_restore_flag(session_dir: str) -> None:
+    """Mark previous Chrome exit as clean in Preferences to suppress 'Restore pages?' popup."""
+    prefs_path = os.path.join(session_dir, "Default", "Preferences")
+    if not os.path.exists(prefs_path):
+        return
+    with contextlib.suppress(Exception):
+        with open(prefs_path, encoding="utf-8") as fh:
+            prefs = json.load(fh)
+        profile = prefs.setdefault("profile", {})
+        if profile.get("exit_type") != "Normal" or profile.get("exited_cleanly") is not True:
+            profile["exit_type"] = "Normal"
+            profile["exited_cleanly"] = True
+            with open(prefs_path, "w", encoding="utf-8") as fh:
+                json.dump(prefs, fh)
+
+
+def kill_session_browsers(sessions_dir: str = SESSIONS_DIR) -> None:
+    """Force-kill only Chrome processes launched with a user-data-dir inside sessions_dir."""
+    if sys.platform != "win32":
+        return
+    target = os.path.abspath(sessions_dir).replace("'", "''")
+    ps_script = (
+        f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -and $_.CommandLine -like '*{target}*' }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+
+
 def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
     """Launch Chrome with an isolated per-user profile and headless-safe viewport."""
     options = Options()
@@ -78,6 +116,10 @@ def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
     options.add_argument("--disable-gpu")
     options.add_argument("--disable-notifications")
     options.add_argument("--disable-infobars")
+    options.add_argument("--no-first-run")
+    options.add_argument("--no-default-browser-check")
+    options.add_argument("--disable-session-crashed-bubble")
+    options.add_argument("--hide-crash-restore-bubble")
     options.add_argument("--window-size=1920,1080")
 
     if headless:
@@ -87,6 +129,7 @@ def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
 
     session_dir = get_session_dir(username)
     os.makedirs(session_dir, exist_ok=True)
+    _clear_crash_restore_flag(session_dir)
     options.add_argument(f"user-data-dir={session_dir}")
 
     service = ChromeService()
