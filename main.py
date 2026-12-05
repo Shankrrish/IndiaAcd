@@ -95,8 +95,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ignore-completion",
-        action="store_true",
-        help="Keep refreshing even when Time Spent >= Required Hours",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_IGNORE_COMPLETION,
+        help="Keep refreshing even when Time Spent >= Required Hours (--no-ignore-completion to disable)",
     )
     return parser.parse_args()
 
@@ -128,12 +129,14 @@ def main() -> None:
     active_sessions: list = []
 
     try:
-        raw_df = pd.read_excel(args.excel, sheet_name="Sheet1", engine="openpyxl")
+        raw_df = pd.read_excel(args.excel, sheet_name="Sheet1", engine="openpyxl", dtype=str, keep_default_na=False)
         df = clean_candidate_frame(raw_df)
         if df.empty:
             arch_count = 0
             with contextlib.suppress(Exception):
-                arch_df = clean_candidate_frame(pd.read_excel(args.excel, sheet_name="Archive", engine="openpyxl"))
+                arch_df = clean_candidate_frame(
+                    pd.read_excel(args.excel, sheet_name="Archive", engine="openpyxl", dtype=str, keep_default_na=False)
+                )
                 arch_count = len(arch_df)
             if arch_count:
                 logger.warning(
@@ -145,8 +148,14 @@ def main() -> None:
             return
 
         eligible = []
+        seen_users: set[str] = set()
         for _, row in df.iterrows():
             username = str(row["Username"]).strip()
+            user_key = username.lower()
+            if user_key in seen_users:
+                logger.warning("Skipping duplicate candidate row in Sheet1: %s", username)
+                continue
+            seen_users.add(user_key)
             status = str(row.get("Status", "")).strip().lower()
             if status == "completed" and not args.ignore_completion:
                 logger.info("Skipping already completed candidate: %s", username)

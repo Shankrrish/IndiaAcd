@@ -30,7 +30,6 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from .config import (
     DASHBOARD_URL,
-    DEFAULT_IMPLICIT_WAIT,
     DEFAULT_PAGE_TIMEOUT,
     LOGIN_URL,
     SCREENSHOTS_DIR,
@@ -88,15 +87,27 @@ def _clear_crash_restore_flag(session_dir: str) -> None:
                 json.dump(prefs, fh)
 
 
-def kill_session_browsers(sessions_dir: str = SESSIONS_DIR) -> None:
-    """Force-kill only Chrome processes launched with a user-data-dir inside sessions_dir."""
+def kill_session_browsers(sessions_dir: str = SESSIONS_DIR, driver_pids: list[int] | None = None) -> None:
+    """Force-kill tracked chromedriver trees and Chrome processes under sessions_dir."""
     if sys.platform != "win32":
         return
+
+    for pid in driver_pids or []:
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+
     target = os.path.abspath(sessions_dir).replace("'", "''")
     ps_script = (
-        f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-        f"Where-Object {{ $_.CommandLine -and $_.CommandLine -like '*{target}*' }} | "
-        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        f"$t = '{target}'; "
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
     with contextlib.suppress(Exception):
         subprocess.run(
@@ -138,7 +149,6 @@ def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
 
     driver = webdriver.Chrome(service=service, options=options)
     driver.set_page_load_timeout(DEFAULT_PAGE_TIMEOUT)
-    driver.implicitly_wait(DEFAULT_IMPLICIT_WAIT)
     return driver
 
 
@@ -157,11 +167,20 @@ def take_screenshot(driver, username: str, tag: str) -> str:
         return ""
 
 
+def _find_first_visible(driver, locator: tuple[str, str]):
+    """Return the first displayed and enabled element matching locator, or False."""
+    for el in driver.find_elements(*locator):
+        with contextlib.suppress(StaleElementReferenceException):
+            if el.is_displayed() and el.is_enabled():
+                return el
+    return False
+
+
 def safe_click(driver, locator: tuple[str, str], timeout: int = 15, max_retries: int = 3) -> bool:
-    """Wait for an element and click it with scroll + JS fallback and retries."""
+    """Wait for the first visible matching element and click it with scroll + JS fallback."""
     for attempt in range(max_retries):
         try:
-            element = WebDriverWait(driver, timeout).until(EC.element_to_be_clickable(locator))
+            element = WebDriverWait(driver, timeout).until(lambda d: _find_first_visible(d, locator))
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
             try:
                 element.click()
@@ -414,7 +433,7 @@ def click_refresh_timer(driver) -> bool:
 
 
 def perform_clean_logout(driver, timeout: int = 3) -> bool:
-    """Click portal LOGOUT so III India Academy updates training hours report."""
+    """Click visible portal LOGOUT (or navigate to logout.php?sesskey=...) so hours commit."""
     try:
         if is_logged_out(driver):
             return True
@@ -427,15 +446,26 @@ def perform_clean_logout(driver, timeout: int = 3) -> bool:
             " | //a[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
             " | //button[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
         )
-        if not safe_click(driver, (By.XPATH, logout_xpath), timeout=timeout, max_retries=1):
-            logger.warning("[Portal] LOGOUT button not clickable; skipping wait.")
-            return False
+        clicked = safe_click(driver, (By.XPATH, logout_xpath), timeout=timeout, max_retries=1)
+        if not clicked:
+            logout_href = ""
+            for anchor in driver.find_elements(By.XPATH, "//a[contains(@href, 'logout.php')]"):
+                href = (anchor.get_attribute("href") or "").strip()
+                if href:
+                    logout_href = href
+                    break
+            if logout_href:
+                logger.info("[Portal] Navigating directly to Moodle logout URL.")
+                driver.get(logout_href)
+            else:
+                logger.warning("[Portal] LOGOUT button/link not found; skipping wait.")
+                return False
 
         confirm_xpath = (
             "//button[normalize-space()='Continue' or normalize-space()='Log out']"
             " | //input[@type='submit' and (@value='Continue' or @value='Log out')]"
         )
-        if driver.find_elements(By.XPATH, confirm_xpath):
+        if _find_first_visible(driver, (By.XPATH, confirm_xpath)):
             safe_click(driver, (By.XPATH, confirm_xpath), timeout=timeout, max_retries=1)
 
         with contextlib.suppress(TimeoutException):

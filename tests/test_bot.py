@@ -1,12 +1,14 @@
 """Unit tests for IndiaAcdBot parsing, retry/session cleanup, and Excel/HTML reporting."""
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
+import main as bot_main
 from subtasks import config, monitor, portal
 from subtasks.reporting import REQUIRED_COLUMNS, ExcelReport, clean_candidate_frame
 
@@ -119,6 +121,29 @@ class TestReportingAndFiltering(unittest.TestCase):
             with open(html_path, encoding="utf-8") as fh:
                 self.assertIn("5h 0m", fh.read())
 
+    def test_permission_error_retains_archived_rows_until_unlocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = os.path.join(tmp, "UserInput.xlsx")
+            pd.DataFrame(
+                [
+                    {"Username": "u1@example.com", "Password": "p1", "Status": "Refreshing"},
+                    {"Username": "u2@example.com", "Password": "p2", "Status": "Refreshing"},
+                ],
+                columns=REQUIRED_COLUMNS,
+            ).to_excel(excel_path, sheet_name="Sheet1", index=False)
+
+            reporter = ExcelReport(excel_path)
+            with patch("subtasks.reporting.pd.ExcelWriter", side_effect=PermissionError("Locked")):
+                reporter.archive_user("u1@example.com", final_status="Completed")
+
+            # Subsequent update once unlocked must flush the cached Archive + Sheet1 without losing u1
+            reporter.update_status("u2@example.com", "Refreshing", **{"Time Spent": "1h 0m"})
+            s1 = clean_candidate_frame(pd.read_excel(excel_path, sheet_name="Sheet1", engine="openpyxl", dtype=str, keep_default_na=False))
+            arch = clean_candidate_frame(pd.read_excel(excel_path, sheet_name="Archive", engine="openpyxl", dtype=str, keep_default_na=False))
+            self.assertEqual(list(s1["Username"]), ["u2@example.com"])
+            self.assertEqual(list(arch["Username"]), ["u1@example.com"])
+            self.assertEqual(arch.iloc[0]["Status"], "Completed")
+
 
 class TestRetryAndCompletionLifecycle(unittest.TestCase):
     def test_login_failure_retries_and_deletes_session(self):
@@ -228,14 +253,110 @@ class TestRetryAndCompletionLifecycle(unittest.TestCase):
             self.assertEqual(arch.iloc[0]["Progress (%)"], "100%")
 
 
-class TestConfigDefaults(unittest.TestCase):
+class TestConfigAndMainFlow(unittest.TestCase):
     def test_config_txt_defaults_and_override(self):
         self.assertFalse(config.DEFAULT_HEADLESS)
         self.assertFalse(config.DEFAULT_IGNORE_COMPLETION)
         self.assertEqual(config.REFRESH_INTERVAL_SECONDS, 120)
 
+    def test_cli_boolean_optional_action_override(self):
+        with (
+            patch.object(bot_main, "DEFAULT_IGNORE_COMPLETION", True),
+            patch.object(sys, "argv", ["main.py", "--no-ignore-completion"]),
+        ):
+            self.assertFalse(bot_main.parse_args().ignore_completion)
+        with (
+            patch.object(bot_main, "DEFAULT_IGNORE_COMPLETION", True),
+            patch.object(sys, "argv", ["main.py"]),
+        ):
+            self.assertTrue(bot_main.parse_args().ignore_completion)
 
-class TestCrashRestoreAndShutdown(unittest.TestCase):
+    def test_main_ignore_completion_numeric_password_and_duplicate_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = os.path.join(tmp, "UserInput.xlsx")
+            df = pd.DataFrame(
+                [
+                    {"Username": "u1@example.com", "Password": 987654, "Status": "Completed"},
+                    {"Username": "u1@example.com", "Password": 987654, "Status": ""},
+                    {"Username": "u2@example.com", "Password": None, "Status": ""},
+                ],
+                columns=REQUIRED_COLUMNS,
+            )
+            df.to_excel(excel_path, sheet_name="Sheet1", index=False)
+
+            captured = {}
+
+            def fake_monitor(eligible, reporter, **kwargs):
+                captured["eligible"] = eligible
+
+            with (
+                patch.object(sys, "argv", ["main.py", "--excel", excel_path, "--ignore-completion"]),
+                patch("main.run_monitor_loop", side_effect=fake_monitor),
+                patch("main.graceful_shutdown"),
+            ):
+                bot_main.main()
+
+            self.assertEqual(len(captured["eligible"]), 2)
+            self.assertEqual(captured["eligible"][0]["Username"], "u1@example.com")
+            self.assertEqual(captured["eligible"][0]["Password"], "987654")
+            self.assertEqual(captured["eligible"][1]["Username"], "u2@example.com")
+            self.assertEqual(captured["eligible"][1]["Password"], "")
+
+    def test_missing_password_fails_fast_without_launching_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = os.path.join(tmp, "UserInput.xlsx")
+            pd.DataFrame(
+                [{"Username": "nopass@example.com", "Password": "", "Status": ""}],
+                columns=REQUIRED_COLUMNS,
+            ).to_excel(excel_path, sheet_name="Sheet1", index=False)
+
+            reporter = ExcelReport(excel_path)
+            with patch("subtasks.monitor.create_driver") as mock_create:
+                res = monitor.initialize_session({"Username": "nopass@example.com", "Password": ""}, reporter)
+
+            self.assertIsNone(res)
+            mock_create.assert_not_called()
+            s1 = pd.read_excel(excel_path, sheet_name="Sheet1", engine="openpyxl", dtype=str, keep_default_na=False)
+            self.assertEqual(s1.iloc[0]["Status"], "Login Failed")
+            self.assertIn("Missing Password", s1.iloc[0]["Exception"])
+
+
+class TestPortalVisibilityAndShutdown(unittest.TestCase):
+    def test_safe_click_skips_hidden_element_and_clicks_visible(self):
+        hidden_el = MagicMock()
+        hidden_el.is_displayed.return_value = False
+        hidden_el.is_enabled.return_value = True
+
+        visible_el = MagicMock()
+        visible_el.is_displayed.return_value = True
+        visible_el.is_enabled.return_value = True
+
+        mock_driver = MagicMock()
+        mock_driver.find_elements.return_value = [hidden_el, visible_el]
+
+        ok = portal.safe_click(mock_driver, ("xpath", "//a"), timeout=1, max_retries=1)
+        self.assertTrue(ok)
+        hidden_el.click.assert_not_called()
+        visible_el.click.assert_called_once()
+
+    def test_perform_clean_logout_navigates_to_sesskey_href_fallback(self):
+        anchor = MagicMock()
+        anchor.get_attribute.return_value = "https://iiiindia.in/login/logout.php?sesskey=abc123"
+
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://iiiindia.in/my"
+        mock_driver.find_elements.return_value = [anchor]
+
+        with (
+            patch("subtasks.portal.is_logged_out", side_effect=[False, True]),
+            patch("subtasks.portal.safe_click", return_value=False),
+            patch("subtasks.portal._find_first_visible", return_value=False),
+        ):
+            ok = portal.perform_clean_logout(mock_driver, timeout=1)
+
+        self.assertTrue(ok)
+        mock_driver.get.assert_called_once_with("https://iiiindia.in/login/logout.php?sesskey=abc123")
+
     def test_clear_crash_restore_flag_updates_preferences(self):
         with tempfile.TemporaryDirectory() as tmp:
             default_dir = os.path.join(tmp, "Default")
@@ -250,9 +371,9 @@ class TestCrashRestoreAndShutdown(unittest.TestCase):
             self.assertEqual(updated["profile"]["exit_type"], "Normal")
             self.assertTrue(updated["profile"]["exited_cleanly"])
 
-    def test_graceful_shutdown_calls_logout_quit_and_session_kill(self):
+    def test_graceful_shutdown_passes_driver_pids_and_calls_kill(self):
         mock_driver = MagicMock()
-        mock_driver.service.process.poll.return_value = None
+        mock_driver.service.process.pid = 4321
         sessions = [{"driver": mock_driver, "username": "u@example.com"}]
         with (
             patch("subtasks.monitor.perform_clean_logout", return_value=True) as mock_logout,
@@ -262,9 +383,21 @@ class TestCrashRestoreAndShutdown(unittest.TestCase):
 
         mock_logout.assert_called_once_with(mock_driver, timeout=2)
         mock_driver.quit.assert_called_once()
-        mock_driver.service.process.kill.assert_called_once()
-        mock_kill.assert_called_once()
+        mock_kill.assert_called_once_with(driver_pids=[4321])
         self.assertEqual(sessions, [])
+
+    def test_kill_session_browsers_uses_tree_kill_and_literal_indexof(self):
+        with (
+            patch.object(portal.sys, "platform", "win32"),
+            patch("subtasks.portal.subprocess.run") as mock_run,
+        ):
+            portal.kill_session_browsers(sessions_dir=r"C:\Bots [Prod]\sessions", driver_pids=[999])
+
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(mock_run.call_args_list[0].args[0], ["taskkill", "/F", "/T", "/PID", "999"])
+        ps_cmd = mock_run.call_args_list[1].args[0][3]
+        self.assertIn("IndexOf", ps_cmd)
+        self.assertNotIn("-like", ps_cmd)
 
 
 if __name__ == "__main__":

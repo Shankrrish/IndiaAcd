@@ -63,12 +63,14 @@ class ExcelReport:
         self.excel_path = excel_path
         self.lock = Lock()
         self.started_at = pd.Timestamp.now().strftime("%d %b %Y, %I:%M:%S %p")
+        self._sheet1_df = pd.DataFrame(columns=REQUIRED_COLUMNS)
+        self._archive_df = pd.DataFrame(columns=REQUIRED_COLUMNS)
         self._ensure_workbook()
 
     def _read_sheets(self) -> tuple[pd.DataFrame, pd.DataFrame]:
-        sheet1 = pd.read_excel(self.excel_path, sheet_name="Sheet1", engine="openpyxl")
+        sheet1 = pd.read_excel(self.excel_path, sheet_name="Sheet1", engine="openpyxl", dtype=str, keep_default_na=False)
         try:
-            archive = pd.read_excel(self.excel_path, sheet_name="Archive", engine="openpyxl")
+            archive = pd.read_excel(self.excel_path, sheet_name="Archive", engine="openpyxl", dtype=str, keep_default_na=False)
         except Exception:
             archive = pd.DataFrame(columns=REQUIRED_COLUMNS)
         return clean_candidate_frame(sheet1), clean_candidate_frame(archive)
@@ -78,23 +80,26 @@ class ExcelReport:
             try:
                 if not os.path.exists(self.excel_path):
                     create_blank_template(self.excel_path)
-                    df, archive_df = pd.DataFrame(columns=REQUIRED_COLUMNS), pd.DataFrame(columns=REQUIRED_COLUMNS)
-                    self.generate_html_report(df, archive_df)
+                    self._sheet1_df = pd.DataFrame(columns=REQUIRED_COLUMNS)
+                    self._archive_df = pd.DataFrame(columns=REQUIRED_COLUMNS)
+                    self.generate_html_report(self._sheet1_df, self._archive_df)
                     return
 
-                raw_s1 = pd.read_excel(self.excel_path, sheet_name="Sheet1", engine="openpyxl")
+                raw_s1 = pd.read_excel(self.excel_path, sheet_name="Sheet1", engine="openpyxl", dtype=str, keep_default_na=False)
                 missing = [col for col in REQUIRED_COLUMNS if col not in raw_s1.columns]
-                df, archive_df = self._read_sheets()
+                self._sheet1_df, self._archive_df = self._read_sheets()
                 if missing:
-                    self._save(df, archive_df)
+                    self._save(self._sheet1_df, self._archive_df)
                 else:
-                    self.generate_html_report(df, archive_df)
+                    self.generate_html_report(self._sheet1_df, self._archive_df)
             except Exception as exc:
                 logger.error("[Reporting] Workbook initialization failed: %s", exc)
 
     def _save(self, df: pd.DataFrame, archive_df: pd.DataFrame | None = None) -> None:
         clean_s1 = clean_candidate_frame(df)
         clean_arch = clean_candidate_frame(archive_df) if archive_df is not None else pd.DataFrame(columns=REQUIRED_COLUMNS)
+        self._sheet1_df = clean_s1
+        self._archive_df = clean_arch
 
         # Always keep live HTML dashboard updated even if Excel is locked open by the user
         self.generate_html_report(clean_s1, clean_arch)
@@ -121,7 +126,8 @@ class ExcelReport:
         """Update status, optional exception, and metric columns for a candidate in Sheet1."""
         with self.lock:
             try:
-                df, archive_df = self._read_sheets()
+                df = self._sheet1_df.copy()
+                archive_df = self._archive_df.copy()
                 mask = df["Username"].astype(str).str.strip() == str(username).strip()
                 if not mask.any():
                     logger.warning("[Reporting] User %s not found in Sheet1", username)
@@ -155,7 +161,8 @@ class ExcelReport:
         """Update final metrics and move a completed candidate row from Sheet1 to Archive."""
         with self.lock:
             try:
-                df, archive_df = self._read_sheets()
+                df = self._sheet1_df.copy()
+                archive_df = self._archive_df.copy()
                 mask = df["Username"].astype(str).str.strip() == str(username).strip()
                 if not mask.any():
                     return

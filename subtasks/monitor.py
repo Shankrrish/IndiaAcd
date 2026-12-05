@@ -27,6 +27,7 @@ from .reporting import ExcelReport
 
 logger = logging.getLogger(__name__)
 _OPEN_DRIVERS: list = []
+_ACTIVE_USERNAMES: set[str] = set()
 
 
 def _metrics_to_report_kwargs(metrics: dict) -> dict:
@@ -78,7 +79,8 @@ def _handle_failure(
     msg = f"Failed after {max_retries} attempts: {reason}"
     logger.error("[Monitor] %s -> %s", username, msg)
     reporter.update_status(username, "Login Failed", exception=msg)
-    delete_user_session(username)
+    if username.strip().lower() not in _ACTIVE_USERNAMES:
+        delete_user_session(username)
     return None
 
 
@@ -91,8 +93,13 @@ def initialize_session(
     ignore_completion: bool = False,
 ) -> dict | None:
     """Open Chrome, authenticate candidate, and inspect Dashboard Course Overview."""
-    username = str(user_row["Username"]).strip()
-    password = str(user_row["Password"]).strip()
+    username = str(user_row.get("Username", "")).strip()
+    password = str(user_row.get("Password", "")).strip()
+    if not password or password.lower() == "nan":
+        logger.error("[Monitor] Missing Password for %s; marking Login Failed.", username)
+        reporter.update_status(username, "Login Failed", exception="Missing Password in UserInput.xlsx")
+        return None
+
     reporter.update_status(username, "In Progress")
 
     driver = None
@@ -132,6 +139,7 @@ def initialize_session(
             return None
 
         reporter.update_status(username, "Refreshing", **report_kwargs)
+        _ACTIVE_USERNAMES.add(username.lower())
         logger.info(
             "[Monitor] Active session started for %s: %s / %s (%s%%)",
             username,
@@ -170,6 +178,7 @@ def _complete_session(active_sessions: list, index: int, session: dict, reporter
     perform_clean_logout(driver)
     _safe_quit(driver)
     active_sessions.pop(index)
+    _ACTIVE_USERNAMES.discard(username.strip().lower())
     reporter.archive_user(username, final_status="Completed", **report_kwargs)
     delete_user_session(username)
 
@@ -249,6 +258,7 @@ def run_monitor_loop(
                     logger.warning("[Monitor] Browser unresponsive for %s: %s", username, exc)
                     _safe_quit(driver)
                     active_sessions.pop(idx)
+                    _ACTIVE_USERNAMES.discard(username.strip().lower())
                     retry_item = _handle_failure(
                         session["user_row"],
                         username,
@@ -265,6 +275,7 @@ def run_monitor_loop(
                     logger.warning("[Monitor] Session expired for %s; scheduling re-login.", username)
                     _safe_quit(driver)
                     active_sessions.pop(idx)
+                    _ACTIVE_USERNAMES.discard(username.strip().lower())
                     retry_item = _handle_failure(
                         session["user_row"],
                         username,
@@ -311,6 +322,7 @@ def run_monitor_loop(
                 take_screenshot(driver, username, "monitor_error")
                 _safe_quit(driver)
                 active_sessions.pop(idx)
+                _ACTIVE_USERNAMES.discard(username.strip().lower())
                 retry_item = _handle_failure(
                     session["user_row"],
                     username,
@@ -340,18 +352,20 @@ def graceful_shutdown(active_sessions: list) -> None:
         if drv is not None and drv not in seen:
             seen.append(drv)
 
+    driver_pids: list[int] = []
     for drv in seen:
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            proc = getattr(getattr(drv, "service", None), "process", None)
+            if proc is not None and getattr(proc, "pid", None):
+                driver_pids.append(int(proc.pid))
         with contextlib.suppress(Exception, KeyboardInterrupt):
             perform_clean_logout(drv, timeout=2)
         with contextlib.suppress(Exception, KeyboardInterrupt):
             _safe_quit(drv)
-        with contextlib.suppress(Exception, KeyboardInterrupt):
-            proc = getattr(getattr(drv, "service", None), "process", None)
-            if proc is not None and proc.poll() is None:
-                proc.kill()
 
     with contextlib.suppress(Exception, KeyboardInterrupt):
-        kill_session_browsers()
+        kill_session_browsers(driver_pids=driver_pids)
 
     active_sessions.clear()
     _OPEN_DRIVERS.clear()
+    _ACTIVE_USERNAMES.clear()
