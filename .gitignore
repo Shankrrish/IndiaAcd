@@ -1,0 +1,24 @@
+# Local runtime and credentials
+.env
+indiaacd_env/
+.venv/
+venv/
+UserInput.xlsx
+UserInput*.xlsx
+sessions/
+Logs/
+screenshots/
+data/
+
+# Generated build output
+build/
+dist/
+*.spec
+
+# Python cache
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# Generated dashboard
+*_ExecutionStatus.html

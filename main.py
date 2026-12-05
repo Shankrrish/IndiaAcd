@@ -1,0 +1,153 @@
+"""
+IndiaAcdBot - Lightweight III India Academy Timer Automation.
+Reads UserInput.xlsx, maintains per-user Chrome sessions, clicks REFRESH TIMER every
+2 minutes until Required Hours are met, logs out cleanly, and deletes completed sessions.
+"""
+import argparse
+import ctypes
+import logging
+import os
+import sys
+
+import pandas as pd
+
+from subtasks.config import (
+    DEFAULT_EXCEL_PATH,
+    LOGS_DIR,
+    LOOP_POLL_SECONDS,
+    MAX_CONCURRENT_SESSIONS,
+    REFRESH_INTERVAL_SECONDS,
+)
+from subtasks.monitor import graceful_shutdown, run_monitor_loop
+from subtasks.reporting import ExcelReport, clean_candidate_frame, create_blank_template
+
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_ES_DISPLAY_REQUIRED = 0x00000002
+_ES_AWAYMODE_REQUIRED = 0x00000040
+
+logger = logging.getLogger(__name__)
+
+
+def _set_keep_awake(enable: bool) -> None:
+    """Prevent or restore Windows sleep during long monitoring runs."""
+    try:
+        flags = (
+            _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED | _ES_AWAYMODE_REQUIRED
+            if enable
+            else _ES_CONTINUOUS
+        )
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def setup_logging() -> None:
+    log_path = os.path.join(LOGS_DIR, "automation.log")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="IndiaAcdBot - III India Academy Timer Automation")
+    parser.add_argument("--excel", default=DEFAULT_EXCEL_PATH, help="Path to UserInput.xlsx")
+    parser.add_argument("--headless", action="store_true", help="Run Chrome in headless mode")
+    parser.add_argument(
+        "--refresh-interval",
+        type=int,
+        default=REFRESH_INTERVAL_SECONDS,
+        help="Seconds between REFRESH TIMER clicks per user (default: 120)",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        default=LOOP_POLL_SECONDS,
+        help="Seconds between round-robin session checks (default: 10)",
+    )
+    parser.add_argument(
+        "--max-sessions",
+        type=int,
+        default=MAX_CONCURRENT_SESSIONS,
+        help="Maximum concurrent Chrome sessions (default: 10)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    setup_logging()
+    args = parse_args()
+
+    logger.info("=" * 60)
+    logger.info("IndiaAcdBot Started")
+    logger.info("Workbook: %s", args.excel)
+    logger.info(
+        "Headless: %s | Refresh Interval: %ss | Poll: %ss | Max Concurrent: %s",
+        args.headless,
+        args.refresh_interval,
+        args.poll_seconds,
+        args.max_sessions,
+    )
+    logger.info("=" * 60)
+
+    if not os.path.exists(args.excel):
+        create_blank_template(args.excel)
+        logger.warning("Created blank template at %s. Add candidate credentials and re-run.", args.excel)
+        return
+
+    _set_keep_awake(True)
+    reporter = ExcelReport(args.excel)
+    active_sessions: list = []
+
+    try:
+        raw_df = pd.read_excel(args.excel, sheet_name="Sheet1", engine="openpyxl")
+        df = clean_candidate_frame(raw_df)
+        if df.empty:
+            logger.warning("No candidates found in Sheet1 of UserInput.xlsx.")
+            return
+
+        eligible = []
+        for _, row in df.iterrows():
+            username = str(row["Username"]).strip()
+            status = str(row.get("Status", "")).strip().lower()
+            if status == "completed":
+                logger.info("Skipping already completed candidate: %s", username)
+                continue
+            eligible.append(row.to_dict())
+
+        if not eligible:
+            logger.info("No eligible candidates to process.")
+            return
+
+        logger.info("Loaded %d eligible candidate(s). Starting monitoring...", len(eligible))
+        run_monitor_loop(
+            eligible,
+            reporter,
+            active_sessions=active_sessions,
+            headless=args.headless,
+            refresh_interval=args.refresh_interval,
+            poll_seconds=args.poll_seconds,
+            max_concurrent=args.max_sessions,
+        )
+
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user (Ctrl+C). Performing clean logout for active sessions...")
+    except Exception:
+        logger.exception("Fatal error during execution")
+    finally:
+        graceful_shutdown(active_sessions)
+        _set_keep_awake(False)
+        logger.info("IndiaAcdBot Finished.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        if getattr(sys, "frozen", False):
+            input("\nPress Enter to exit...")
