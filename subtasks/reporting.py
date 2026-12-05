@@ -176,7 +176,7 @@ class ExcelReport:
                 logger.error("[Reporting] Archival failed for %s: %s", username, exc)
 
     def generate_html_report(self, df: pd.DataFrame, archive_df: pd.DataFrame | None = None) -> None:
-        """Render responsive dark-themed HTML execution dashboard without exposing passwords."""
+        """Render responsive dark-themed HTML execution dashboard without exposing credentials or usernames."""
         try:
             html_path = os.path.splitext(self.excel_path)[0] + "_ExecutionStatus.html"
             active_df = clean_candidate_frame(df)
@@ -185,12 +185,11 @@ class ExcelReport:
             active_clean = active_df.where(active_df.notna(), "")
             archived_clean = archived_df.where(archived_df.notna(), "")
             full_df = pd.concat([active_clean, archived_clean], ignore_index=True)
-            display_df = full_df.drop(columns=["Password"], errors="ignore")
+            display_df = full_df.drop(columns=["Password", "Username"], errors="ignore")
 
             preferred_columns = [
                 "Status",
                 "Exception",
-                "Username",
                 "Candidate Name",
                 "Time Spent",
                 "Required Hours",

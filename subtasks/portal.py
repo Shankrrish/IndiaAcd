@@ -364,7 +364,7 @@ def click_refresh_timer(driver) -> bool:
     return True
 
 
-def perform_clean_logout(driver) -> bool:
+def perform_clean_logout(driver, timeout: int = 3) -> bool:
     """Click portal LOGOUT so III India Academy updates training hours report."""
     try:
         if is_logged_out(driver):
@@ -374,23 +374,23 @@ def perform_clean_logout(driver) -> bool:
             driver.get(DASHBOARD_URL)
 
         logout_xpath = (
-            "//a[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
+            "//a[contains(@href, 'logout')]"
+            " | //a[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
             " | //button[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
         )
-        if not safe_click(driver, (By.XPATH, logout_xpath), timeout=8, max_retries=2):
-            logger.warning("[Portal] LOGOUT button not clickable; trying Moodle logout URL.")
+        if not safe_click(driver, (By.XPATH, logout_xpath), timeout=timeout, max_retries=1):
+            logger.warning("[Portal] LOGOUT button not clickable; skipping wait.")
             return False
 
-        # Handle optional Moodle logout confirmation prompt
         confirm_xpath = (
             "//button[normalize-space()='Continue' or normalize-space()='Log out']"
             " | //input[@type='submit' and (@value='Continue' or @value='Log out')]"
         )
         if driver.find_elements(By.XPATH, confirm_xpath):
-            safe_click(driver, (By.XPATH, confirm_xpath), timeout=5, max_retries=1)
+            safe_click(driver, (By.XPATH, confirm_xpath), timeout=timeout, max_retries=1)
 
         with contextlib.suppress(TimeoutException):
-            WebDriverWait(driver, 8).until(lambda d: is_logged_out(d))
+            WebDriverWait(driver, timeout).until(lambda d: is_logged_out(d))
         logger.info("[Portal] Performed clean portal LOGOUT.")
         return True
     except Exception as exc:

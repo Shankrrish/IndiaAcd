@@ -83,7 +83,11 @@ class TestReportingAndFiltering(unittest.TestCase):
             pd.DataFrame(rows, columns=REQUIRED_COLUMNS).to_excel(excel_path, sheet_name="Sheet1", index=False)
 
             reporter = ExcelReport(excel_path)
-            reporter.update_status("user1@example.com", "Refreshing", **{"Time Spent": "10h 0m", "Progress (%)": "20%"})
+            reporter.update_status(
+                "user1@example.com",
+                "Refreshing",
+                **{"Candidate Name": "User One", "Time Spent": "10h 0m", "Progress (%)": "20%"},
+            )
 
             saved_s1 = clean_candidate_frame(pd.read_excel(excel_path, sheet_name="Sheet1", engine="openpyxl"))
             self.assertEqual(len(saved_s1), 2)
@@ -91,7 +95,8 @@ class TestReportingAndFiltering(unittest.TestCase):
             html_path = os.path.join(tmp, "UserInput_ExecutionStatus.html")
             with open(html_path, encoding="utf-8") as fh:
                 html_text = fh.read()
-            self.assertIn("user1@example.com", html_text)
+            self.assertIn("User One", html_text)
+            self.assertNotIn("user1@example.com", html_text)
             self.assertNotIn("secret1", html_text)
             self.assertNotIn("secret2", html_text)
             self.assertIn('<div class="label">Total Candidates</div><div class="value">2</div>', html_text)

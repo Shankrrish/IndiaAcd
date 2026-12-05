@@ -25,6 +25,7 @@ from .portal import (
 from .reporting import ExcelReport
 
 logger = logging.getLogger(__name__)
+_OPEN_DRIVERS: list = []
 
 
 def _metrics_to_report_kwargs(metrics: dict) -> dict:
@@ -43,6 +44,8 @@ def _metrics_to_report_kwargs(metrics: dict) -> dict:
 def _safe_quit(driver) -> None:
     if driver is None:
         return
+    with contextlib.suppress(ValueError):
+        _OPEN_DRIVERS.remove(driver)
     with contextlib.suppress(Exception):
         driver.quit()
 
@@ -94,6 +97,7 @@ def initialize_session(
     driver = None
     try:
         driver = create_driver(username, headless=headless)
+        _OPEN_DRIVERS.append(driver)
         status, msg = perform_login(driver, username, password)
         if status != "success":
             _safe_quit(driver)
@@ -325,16 +329,21 @@ def run_monitor_loop(
 
 
 def graceful_shutdown(active_sessions: list) -> None:
-    """Click portal LOGOUT on all open sessions and close browsers on exit."""
+    """Click portal LOGOUT on all open browsers (including in-flight ones) and close them on exit."""
+    seen: list = []
     for session in list(active_sessions):
-        driver = session.get("driver")
-        username = session.get("username", "unknown")
-        if driver is None:
-            continue
-        try:
-            logger.info("[Monitor] Clean logout on exit for %s...", username)
-            perform_clean_logout(driver)
-        except Exception:
-            pass
-        _safe_quit(driver)
+        drv = session.get("driver")
+        if drv is not None and drv not in seen:
+            seen.append(drv)
+    for drv in list(_OPEN_DRIVERS):
+        if drv is not None and drv not in seen:
+            seen.append(drv)
+
+    for drv in seen:
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            perform_clean_logout(drv, timeout=2)
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            _safe_quit(drv)
+
     active_sessions.clear()
+    _OPEN_DRIVERS.clear()
