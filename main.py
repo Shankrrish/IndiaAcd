@@ -108,8 +108,9 @@ def main() -> None:
     logger.info("IndiaAcdBot Started")
     logger.info("Workbook: %s", args.excel)
     logger.info(
-        "Headless: %s | Refresh Interval: %ss | Poll: %ss | Max Concurrent: %s",
+        "Headless: %s | Ignore Completion: %s | Refresh Interval: %ss | Poll: %ss | Max Concurrent: %s",
         args.headless,
+        args.ignore_completion,
         args.refresh_interval,
         args.poll_seconds,
         args.max_sessions,
@@ -136,7 +137,7 @@ def main() -> None:
         for _, row in df.iterrows():
             username = str(row["Username"]).strip()
             status = str(row.get("Status", "")).strip().lower()
-            if status == "completed":
+            if status == "completed" and not args.ignore_completion:
                 logger.info("Skipping already completed candidate: %s", username)
                 continue
             eligible.append(row.to_dict())
