@@ -15,5 +15,5 @@
 1. Never commit, overwrite, or run tests directly against root `UserInput.xlsx` or `.env`.
 2. `build.py` must generate a fresh blank `UserInput.xlsx` template in `dist/Client_Package/` and never copy local credentials, `sessions/`, or `Logs/`.
 3. Always click portal `LOGOUT` before closing Chrome (`driver.quit()`), so III India Academy saves training hours.
-4. Delete `sessions/<safe_username>` only after candidate completion (`Time Spent >= Required Hours`) or final exhausted login failure.
+4. Delete `sessions/<safe_username>` after candidate completion (`Time Spent >= Required Hours`), final exhausted login failure, and delete all session folders in `sessions/` on `Ctrl+C` shutdown.
 5. Keep `portal.py` using `WebDriverWait` + `EC.staleness_of` (no blind `time.sleep` for page loads) and `--window-size=1920,1080` for headless compatibility.

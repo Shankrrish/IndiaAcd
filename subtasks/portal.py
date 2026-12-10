@@ -53,8 +53,29 @@ def get_session_dir(username: str) -> str:
     return os.path.join(SESSIONS_DIR, sanitize_session_name(username))
 
 
-def delete_user_session(username: str, retries: int = 3, delay: float = 0.5) -> bool:
-    """Delete a candidate's persistent Chrome profile directory."""
+def kill_user_browser(username: str) -> None:
+    """Force-kill any lingering Chrome/Crashpad processes using a specific user's session folder."""
+    if sys.platform != "win32":
+        return
+    session_dir = os.path.abspath(get_session_dir(username)).replace("'", "''")
+    ps_script = (
+        f"$t = '{session_dir}'; "
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='chrome_crashpad_handler.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            check=False,
+        )
+
+
+def delete_user_session(username: str, retries: int = 8, delay: float = 0.5) -> bool:
+    """Delete a candidate's persistent Chrome profile directory, releasing any lingering locks."""
     session_dir = get_session_dir(username)
     if not os.path.exists(session_dir):
         return True
@@ -65,11 +86,46 @@ def delete_user_session(username: str, retries: int = 3, delay: float = 0.5) -> 
             logger.info("[Portal] Deleted Chrome session folder: %s", session_dir)
             return True
         except Exception as exc:
+            if attempt == 1:
+                kill_user_browser(username)
             if attempt < retries - 1:
                 time.sleep(delay)
             else:
                 logger.warning("[Portal] Could not delete session folder %s: %s", session_dir, exc)
     return False
+
+
+def delete_all_sessions(sessions_dir: str | None = None, retries: int = 8, delay: float = 0.5) -> bool:
+    """Delete all candidate Chrome profile folders inside sessions_dir (used on Ctrl+C shutdown)."""
+    target_dir = sessions_dir or SESSIONS_DIR
+    if not os.path.exists(target_dir):
+        return True
+
+    all_removed = True
+    for entry in list(os.listdir(target_dir)):
+        entry_path = os.path.join(target_dir, entry)
+        removed = False
+        for attempt in range(retries):
+            try:
+                if os.path.isdir(entry_path):
+                    shutil.rmtree(entry_path)
+                elif os.path.exists(entry_path):
+                    os.remove(entry_path)
+                removed = True
+                break
+            except Exception as exc:
+                if attempt == 1:
+                    kill_session_browsers(sessions_dir=target_dir)
+                if attempt < retries - 1:
+                    time.sleep(delay)
+                else:
+                    logger.warning("[Portal] Could not delete session path %s: %s", entry_path, exc)
+        if not removed:
+            all_removed = False
+
+    if all_removed:
+        logger.info("[Portal] Deleted all Chrome session folders in: %s", target_dir)
+    return all_removed
 
 
 def _clear_crash_restore_flag(session_dir: str) -> None:
@@ -88,7 +144,7 @@ def _clear_crash_restore_flag(session_dir: str) -> None:
                 json.dump(prefs, fh)
 
 
-def kill_session_browsers(sessions_dir: str = SESSIONS_DIR, driver_pids: list[int] | None = None) -> None:
+def kill_session_browsers(sessions_dir: str | None = None, driver_pids: list[int] | None = None) -> None:
     """Force-kill tracked chromedriver trees and Chrome processes under sessions_dir."""
     if sys.platform != "win32":
         return
@@ -103,10 +159,10 @@ def kill_session_browsers(sessions_dir: str = SESSIONS_DIR, driver_pids: list[in
                 check=False,
             )
 
-    target = os.path.abspath(sessions_dir).replace("'", "''")
+    target = os.path.abspath(sessions_dir or SESSIONS_DIR).replace("'", "''")
     ps_script = (
         f"$t = '{target}'; "
-        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='chrome_crashpad_handler.exe'\" | "
         "Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
@@ -303,8 +359,19 @@ def parse_dashboard_html(html: str) -> dict:
     }
 
 
+_VISIBLE_LOGIN_XPATH = (
+    "//button[@id='loginbtn']"
+    " | //input[@id='username']"
+    " | //a[contains(@href, 'login/index.php')]"
+    " | //a[translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='log in'"
+    " or translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='login']"
+    " | //button[translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='log in'"
+    " or translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='login']"
+)
+
+
 def is_logged_out(driver) -> bool:
-    """Return True if the browser is on the Moodle login page (excluding logout.php confirm)."""
+    """Return True if logged out, on the login page, or a visible 'Log in' button/link is shown."""
     try:
         current_url = (driver.current_url or "").lower()
         if "logout.php" in current_url:
@@ -312,6 +379,8 @@ def is_logged_out(driver) -> bool:
         if "login/index.php" in current_url or current_url.rstrip("/").endswith("/login"):
             return True
         if driver.find_elements(By.ID, "loginbtn") and driver.find_elements(By.ID, "username"):
+            return True
+        if _find_first_visible(driver, (By.XPATH, _VISIBLE_LOGIN_XPATH)):
             return True
     except Exception:
         return True
@@ -391,26 +460,36 @@ def perform_login(driver, username: str, password: str) -> tuple[str, str]:
 
 
 def _wait_for_dashboard_metrics(driver) -> None:
-    """Wait for Moodle Course overview AJAX block (Required hours) to finish rendering."""
+    """Wait for Moodle Course overview AJAX block (Required hours) or detect logged-out state."""
     WebDriverWait(driver, DEFAULT_PAGE_TIMEOUT).until(
-        lambda d: "required hours" in (d.page_source or "").lower()
+        lambda d: is_logged_out(d)
+        or "required hours" in (d.page_source or "").lower()
         or len(d.find_elements(By.CSS_SELECTOR, "p.dashhourclass")) > 0
     )
 
 
 def read_dashboard_timer(driver) -> dict:
     """Ensure browser is on /my, wait for Course overview AJAX, and parse metrics."""
+    if is_logged_out(driver):
+        return {"valid": False, "logged_out": True}
     if "/my" not in (driver.current_url or "").lower():
         driver.get(DASHBOARD_URL)
     _wait_for_dashboard_metrics(driver)
+    if is_logged_out(driver):
+        return {"valid": False, "logged_out": True}
     return parse_dashboard_html(driver.page_source)
 
 
 def click_refresh_timer(driver) -> bool:
-    """Click REFRESH TIMER on /my and wait for page reload before returning."""
+    """Click REFRESH TIMER on /my and wait for page reload (returning early if logged out)."""
+    if is_logged_out(driver):
+        return False
+
     if "/my" not in (driver.current_url or "").lower():
         driver.get(DASHBOARD_URL)
         _wait_for_dashboard_metrics(driver)
+        if is_logged_out(driver):
+            return False
 
     refresh_xpath = (
         "//a[contains(@class, 'btn-warning') and "
@@ -424,6 +503,8 @@ def click_refresh_timer(driver) -> bool:
 
     clicked = safe_click(driver, (By.XPATH, refresh_xpath), timeout=10, max_retries=3)
     if not clicked:
+        if is_logged_out(driver):
+            return False
         logger.warning("[Portal] REFRESH TIMER button not found; reloading dashboard URL directly.")
         driver.get(DASHBOARD_URL)
 
@@ -432,7 +513,7 @@ def click_refresh_timer(driver) -> bool:
             WebDriverWait(driver, DEFAULT_PAGE_TIMEOUT).until(EC.staleness_of(old_body))
 
     _wait_for_dashboard_metrics(driver)
-    return True
+    return not is_logged_out(driver)
 
 
 def _has_completed_logout(driver) -> bool:

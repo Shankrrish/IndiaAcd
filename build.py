@@ -33,7 +33,7 @@ Instructions:
 5. Logs and failure screenshots are stored in 'Logs' and 'screenshots'.
 
 To Stop:
-Press Ctrl+C in the console window so active sessions log out cleanly.
+Press Ctrl+C in the console window to log out active sessions, close bot Chrome windows, and delete session folders.
 """
 
 

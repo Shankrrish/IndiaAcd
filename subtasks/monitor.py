@@ -15,9 +15,11 @@ from .config import (
 from .portal import (
     click_refresh_timer,
     create_driver,
+    delete_all_sessions,
     delete_user_session,
     is_logged_out,
     kill_session_browsers,
+    kill_user_browser,
     perform_clean_logout,
     perform_login,
     read_dashboard_timer,
@@ -140,10 +142,13 @@ def initialize_session(
             )
             perform_clean_logout(driver)
             _safe_quit(driver)
+            kill_user_browser(username)
             reporter.archive_user(username, final_status="Completed", **report_kwargs)
             delete_user_session(username)
             return None
 
+        clean_row = dict(user_row)
+        clean_row["_retry_count"] = 0
         reporter.update_status(username, "Refreshing", **report_kwargs)
         _ACTIVE_USERNAMES.add(username.lower())
         logger.info(
@@ -155,7 +160,7 @@ def initialize_session(
         )
         return {
             "driver": driver,
-            "user_row": dict(user_row),
+            "user_row": clean_row,
             "username": username,
             "password": password,
             "last_refresh": time.monotonic(),
@@ -183,10 +188,72 @@ def _complete_session(active_sessions: list, index: int, session: dict, reporter
     )
     perform_clean_logout(driver)
     _safe_quit(driver)
+    kill_user_browser(username)
     active_sessions.pop(index)
     _ACTIVE_USERNAMES.discard(username.strip().lower())
     reporter.archive_user(username, final_status="Completed", **report_kwargs)
     delete_user_session(username)
+
+
+def _recover_session(
+    active_sessions: list,
+    index: int,
+    session: dict,
+    retry_queue: list,
+    reporter: ExcelReport,
+    reason: str,
+    retry_delay: int,
+    max_retries: int,
+    ignore_completion: bool,
+) -> bool:
+    """
+    Attempt an immediate in-browser re-login whenever a refresh logs out or fails.
+    Falls back to retry_queue (with reserved concurrency slot) if in-place login fails.
+    """
+    driver = session["driver"]
+    username = session["username"]
+    password = session["password"]
+    logger.warning("[Monitor] Refresh/session recovery triggered for %s (%s); attempting automatic login...", username, reason)
+    reporter.update_status(username, "In Progress", exception=f"Auto re-login ({reason})")
+
+    try:
+        _ = driver.current_url
+        status, msg = perform_login(driver, username, password)
+        if status == "success":
+            metrics = read_dashboard_timer(driver)
+            if metrics.get("valid"):
+                session["user_row"]["_retry_count"] = 0
+                session["last_refresh"] = time.monotonic()
+                if metrics["completed"] and not ignore_completion:
+                    _complete_session(active_sessions, index, session, reporter, metrics)
+                else:
+                    reporter.update_status(username, "Refreshing", **_metrics_to_report_kwargs(metrics))
+                    logger.info(
+                        "[Monitor] Automatic re-login succeeded for %s (%s / %s).",
+                        username,
+                        metrics["spent_display"],
+                        metrics["required_display"],
+                    )
+                return True
+            msg = "Course overview metrics unavailable after re-login"
+    except Exception as exc:
+        msg = str(exc)
+
+    take_screenshot(driver, username, "relogin_failed")
+    _safe_quit(driver)
+    active_sessions.pop(index)
+    _ACTIVE_USERNAMES.discard(username.strip().lower())
+    retry_item = _handle_failure(
+        session["user_row"],
+        username,
+        f"Auto re-login failed: {msg}",
+        reporter,
+        retry_delay=retry_delay,
+        max_retries=max_retries,
+    )
+    if retry_item:
+        retry_queue.append(retry_item)
+    return False
 
 
 def run_monitor_loop(
@@ -235,8 +302,8 @@ def run_monitor_loop(
             elif result:
                 active_sessions.append(result)
 
-        # 2. Launch pending candidates up to max_concurrent
-        while pending_queue and len(active_sessions) < max_concurrent:
+        # 2. Launch pending candidates up to max_concurrent (reserving slots for due/pending retries)
+        while pending_queue and (len(active_sessions) + len(retry_queue)) < max_concurrent:
             next_row = pending_queue.pop(0)
             result = initialize_session(
                 next_row,
@@ -278,20 +345,17 @@ def run_monitor_loop(
                     continue
 
                 if is_logged_out(driver):
-                    logger.warning("[Monitor] Session expired for %s; scheduling re-login.", username)
-                    _safe_quit(driver)
-                    active_sessions.pop(idx)
-                    _ACTIVE_USERNAMES.discard(username.strip().lower())
-                    retry_item = _handle_failure(
-                        session["user_row"],
-                        username,
-                        "Portal session expired",
+                    _recover_session(
+                        active_sessions,
+                        idx,
+                        session,
+                        retry_queue,
                         reporter,
+                        reason="session logged out",
                         retry_delay=retry_delay,
                         max_retries=max_retries,
+                        ignore_completion=ignore_completion,
                     )
-                    if retry_item:
-                        retry_queue.append(retry_item)
                     continue
 
                 elapsed = time.monotonic() - session["last_refresh"]
@@ -299,14 +363,70 @@ def run_monitor_loop(
                     continue
 
                 logger.info("[Monitor] Refreshing timer for %s (elapsed %.0fs)...", username, elapsed)
-                click_refresh_timer(driver)
+                try:
+                    still_logged_in = click_refresh_timer(driver)
+                except Exception as refresh_exc:
+                    logger.warning("[Monitor] Refresh failed for %s: %s", username, refresh_exc)
+                    _recover_session(
+                        active_sessions,
+                        idx,
+                        session,
+                        retry_queue,
+                        reporter,
+                        reason=f"refresh error: {refresh_exc}",
+                        retry_delay=retry_delay,
+                        max_retries=max_retries,
+                        ignore_completion=ignore_completion,
+                    )
+                    continue
+
                 session["last_refresh"] = time.monotonic()
                 session["refresh_count"] += 1
 
-                metrics = read_dashboard_timer(driver)
-                if not metrics.get("valid"):
-                    logger.warning("[Monitor] Timer metrics missing after refresh for %s.", username)
-                    take_screenshot(driver, username, "refresh_parse_missing")
+                if not still_logged_in or is_logged_out(driver):
+                    _recover_session(
+                        active_sessions,
+                        idx,
+                        session,
+                        retry_queue,
+                        reporter,
+                        reason="logged out during refresh",
+                        retry_delay=retry_delay,
+                        max_retries=max_retries,
+                        ignore_completion=ignore_completion,
+                    )
+                    continue
+
+                try:
+                    metrics = read_dashboard_timer(driver)
+                except Exception as read_exc:
+                    logger.warning("[Monitor] Reading timer failed after refresh for %s: %s", username, read_exc)
+                    _recover_session(
+                        active_sessions,
+                        idx,
+                        session,
+                        retry_queue,
+                        reporter,
+                        reason=f"dashboard read error: {read_exc}",
+                        retry_delay=retry_delay,
+                        max_retries=max_retries,
+                        ignore_completion=ignore_completion,
+                    )
+                    continue
+
+                if metrics.get("logged_out") or is_logged_out(driver) or not metrics.get("valid"):
+                    take_screenshot(driver, username, "refresh_invalid_or_logged_out")
+                    _recover_session(
+                        active_sessions,
+                        idx,
+                        session,
+                        retry_queue,
+                        reporter,
+                        reason="logged out" if metrics.get("logged_out") else "timer metrics missing after refresh",
+                        retry_delay=retry_delay,
+                        max_retries=max_retries,
+                        ignore_completion=ignore_completion,
+                    )
                     continue
 
                 if metrics["completed"] and not ignore_completion:
@@ -371,6 +491,8 @@ def graceful_shutdown(active_sessions: list) -> None:
 
     with contextlib.suppress(Exception, KeyboardInterrupt):
         kill_session_browsers(driver_pids=driver_pids)
+    with contextlib.suppress(Exception, KeyboardInterrupt):
+        delete_all_sessions()
 
     active_sessions.clear()
     _OPEN_DRIVERS.clear()

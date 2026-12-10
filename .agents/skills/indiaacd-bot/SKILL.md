@@ -30,10 +30,11 @@ Lightweight multi-user Selenium bot for **III India Academy** (`https://iiiindia
 - Queue any `login_failed` or transient `error` in `retry_queue` up to `MAX_LOGIN_RETRIES`.
 - Retain `_sheet1_df` and `_archive_df` in memory when `UserInput.xlsx` hits `PermissionError` (open in Excel) so completed archivals flush cleanly once unlocked.
 
-## 4. Completion, Logout & `Ctrl+C` Hygiene
-1. In `perform_clean_logout()`, click the visible `LOGOUT` element first; if unavailable, extract `a[href*='logout.php']` (`sesskey=...`) and call `driver.get(href)`.
-2. When `spent_minutes >= required_minutes` (and not `ignore_completion`): `perform_clean_logout` -> `driver.quit()` -> `archive_user` -> `delete_user_session`.
-3. On `Ctrl+C`, `graceful_shutdown()` logs out open browsers, quits drivers, kills tracked `chromedriver.exe` trees (`taskkill /F /T /PID`), and cleans up `chrome.exe` processes matching `SESSIONS_DIR` via literal `.IndexOf`.
+## 4. Completion, Re-Login, Logout & `Ctrl+C` Hygiene
+1. `is_logged_out()` detects `/login/index.php`, `#username`/`#loginbtn`, and any visible `Log in` link/button (while excluding `logout.php`). If a refresh lands on a logged-out page, `_recover_logged_out_session()` re-authenticates in-place and resets `_retry_count = 0`.
+2. `perform_clean_logout()` runs the 2-step Moodle logout (`LOGOUT` -> wait for `Continue` POST form -> submit & wait for server redirect).
+3. When `spent_minutes >= required_minutes` (and not `ignore_completion`): `perform_clean_logout` -> `_safe_quit` -> `kill_user_browser` -> `archive_user` -> `delete_user_session` (8 retries with lock cleanup).
+4. On `Ctrl+C`, `graceful_shutdown()` logs out open browsers, quits drivers, kills tracked `chromedriver.exe` trees (`taskkill /F /T /PID`) and `sessions/` Chrome/Crashpad processes, and calls `delete_all_sessions()` to empty `sessions/`.
 
 ## 5. Client Packaging & Verification
 - `build.py` always creates `dist/IndiaAcdBot_Client_Package.zip` from a clean temporary staging directory (0-row `UserInput.xlsx` + default `config.txt`), while preserving existing local test files in `dist/Client_Package/` unless `--reset-package` is passed.

@@ -232,6 +232,7 @@ class TestRetryAndCompletionLifecycle(unittest.TestCase):
                 patch("subtasks.monitor.read_dashboard_timer", side_effect=[incomplete_metrics, complete_metrics]),
                 patch("subtasks.monitor.click_refresh_timer", return_value=True) as mock_refresh,
                 patch("subtasks.monitor.perform_clean_logout", return_value=True) as mock_logout,
+                patch("subtasks.monitor.kill_user_browser"),
             ):
                 monitor.run_monitor_loop(
                     [{"Username": user, "Password": "good"}],
@@ -251,6 +252,175 @@ class TestRetryAndCompletionLifecycle(unittest.TestCase):
             self.assertEqual(len(arch), 1)
             self.assertEqual(arch.iloc[0]["Status"], "Completed")
             self.assertEqual(arch.iloc[0]["Progress (%)"], "100%")
+
+    def test_after_refresh_logged_out_triggers_immediate_in_place_relogin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = os.path.join(tmp, "UserInput.xlsx")
+            sessions_dir = os.path.join(tmp, "sessions")
+            os.makedirs(sessions_dir, exist_ok=True)
+            user = "relogin@example.com"
+            pd.DataFrame(
+                [{"Username": user, "Password": "good", "Status": ""}],
+                columns=REQUIRED_COLUMNS,
+            ).to_excel(excel_path, sheet_name="Sheet1", index=False)
+
+            reporter = ExcelReport(excel_path)
+            mock_driver = MagicMock()
+            mock_driver.current_url = "https://iiiindia.in/my"
+
+            def fake_create_driver(username, headless=False):
+                path = os.path.join(sessions_dir, portal.sanitize_session_name(username))
+                os.makedirs(path, exist_ok=True)
+                return mock_driver
+
+            incomplete_metrics = {
+                "valid": True,
+                "candidate_name": "RELOGIN USER",
+                "required_minutes": 4500,
+                "spent_minutes": 4440,
+                "required_display": "75h 0m",
+                "spent_display": "74h 0m",
+                "due_date": "22 Jan 2027",
+                "progress_pct": 98,
+                "completed": False,
+            }
+            complete_metrics = {
+                **incomplete_metrics,
+                "spent_minutes": 4505,
+                "spent_display": "75h 5m",
+                "progress_pct": 100,
+                "completed": True,
+            }
+
+            with (
+                patch.object(portal, "SESSIONS_DIR", sessions_dir),
+                patch.object(config, "SESSIONS_DIR", sessions_dir),
+                patch("subtasks.monitor.create_driver", side_effect=fake_create_driver) as mock_create,
+                patch("subtasks.monitor.perform_login", return_value=("success", "Logged In")) as mock_login,
+                patch("subtasks.monitor.is_logged_out", return_value=False),
+                # Refresh returns False (simulating session logged out / Login button visible after refresh)
+                patch("subtasks.monitor.click_refresh_timer", return_value=False),
+                patch("subtasks.monitor.read_dashboard_timer", side_effect=[incomplete_metrics, complete_metrics]),
+                patch("subtasks.monitor.perform_clean_logout", return_value=True) as mock_logout,
+                patch("subtasks.monitor.kill_user_browser"),
+            ):
+                monitor.run_monitor_loop(
+                    [{"Username": user, "Password": "good"}],
+                    reporter,
+                    refresh_interval=0,
+                    poll_seconds=0,
+                )
+
+            # Browser created once; re-login happened in-place (2 total perform_login calls: initial + relogin)
+            mock_create.assert_called_once()
+            self.assertEqual(mock_login.call_count, 2)
+            mock_logout.assert_called_once_with(mock_driver)
+            self.assertFalse(os.path.exists(os.path.join(sessions_dir, portal.sanitize_session_name(user))))
+
+    def test_refresh_exception_or_invalid_metrics_triggers_automatic_relogin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = os.path.join(tmp, "UserInput.xlsx")
+            sessions_dir = os.path.join(tmp, "sessions")
+            os.makedirs(sessions_dir, exist_ok=True)
+            user = "err_refresh@example.com"
+            pd.DataFrame(
+                [{"Username": user, "Password": "good", "Status": ""}],
+                columns=REQUIRED_COLUMNS,
+            ).to_excel(excel_path, sheet_name="Sheet1", index=False)
+
+            reporter = ExcelReport(excel_path)
+            mock_driver = MagicMock()
+            mock_driver.current_url = "https://iiiindia.in/my"
+
+            incomplete_metrics = {
+                "valid": True,
+                "candidate_name": "ERR USER",
+                "required_minutes": 4500,
+                "spent_minutes": 4440,
+                "required_display": "75h 0m",
+                "spent_display": "74h 0m",
+                "due_date": "22 Jan 2027",
+                "progress_pct": 98,
+                "completed": False,
+            }
+            complete_metrics = {**incomplete_metrics, "spent_minutes": 4505, "spent_display": "75h 5m", "progress_pct": 100, "completed": True}
+
+            with (
+                patch.object(portal, "SESSIONS_DIR", sessions_dir),
+                patch.object(config, "SESSIONS_DIR", sessions_dir),
+                patch("subtasks.monitor.create_driver", return_value=mock_driver) as mock_create,
+                patch("subtasks.monitor.perform_login", return_value=("success", "Logged In")) as mock_login,
+                patch("subtasks.monitor.is_logged_out", return_value=False),
+                # Simulate refresh throwing an exception (timeout/network failure during refresh)
+                patch("subtasks.monitor.click_refresh_timer", side_effect=RuntimeError("Refresh timeout")),
+                patch("subtasks.monitor.read_dashboard_timer", side_effect=[incomplete_metrics, complete_metrics]),
+                patch("subtasks.monitor.perform_clean_logout", return_value=True),
+                patch("subtasks.monitor.kill_user_browser"),
+            ):
+                monitor.run_monitor_loop(
+                    [{"Username": user, "Password": "good"}],
+                    reporter,
+                    refresh_interval=0,
+                    poll_seconds=0,
+                )
+
+            mock_create.assert_called_once()
+            self.assertEqual(mock_login.call_count, 2)
+
+    def test_retry_queue_reserves_slot_so_pending_candidates_do_not_starve_relogin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = os.path.join(tmp, "UserInput.xlsx")
+            sessions_dir = os.path.join(tmp, "sessions")
+            os.makedirs(sessions_dir, exist_ok=True)
+            pd.DataFrame(
+                [
+                    {"Username": "u1@example.com", "Password": "p1", "Status": ""},
+                    {"Username": "u2@example.com", "Password": "p2", "Status": ""},
+                ],
+                columns=REQUIRED_COLUMNS,
+            ).to_excel(excel_path, sheet_name="Sheet1", index=False)
+
+            reporter = ExcelReport(excel_path)
+            login_order = []
+
+            def fake_login(drv, username, password):
+                login_order.append(username)
+                # u1 fails its 1st attempt, succeeds on its 2nd attempt before u2 starts
+                if username == "u1@example.com" and login_order.count("u1@example.com") == 1:
+                    return ("error", "Transient network drop")
+                return ("success", "Logged In")
+
+            complete_metrics = {
+                "valid": True,
+                "candidate_name": "DONE",
+                "required_minutes": 4500,
+                "spent_minutes": 4505,
+                "required_display": "75h 0m",
+                "spent_display": "75h 5m",
+                "due_date": "22 Jan 2027",
+                "progress_pct": 100,
+                "completed": True,
+            }
+
+            with (
+                patch.object(portal, "SESSIONS_DIR", sessions_dir),
+                patch.object(config, "SESSIONS_DIR", sessions_dir),
+                patch("subtasks.monitor.create_driver", return_value=MagicMock()),
+                patch("subtasks.monitor.perform_login", side_effect=fake_login),
+                patch("subtasks.monitor.read_dashboard_timer", return_value=complete_metrics),
+                patch("subtasks.monitor.perform_clean_logout", return_value=True),
+                patch("subtasks.monitor.kill_user_browser"),
+            ):
+                monitor.run_monitor_loop(
+                    [{"Username": "u1@example.com", "Password": "p1"}, {"Username": "u2@example.com", "Password": "p2"}],
+                    reporter,
+                    max_concurrent=1,
+                    retry_delay=1,
+                    poll_seconds=1,
+                )
+
+            # u1 must finish retrying and re-login BEFORE u2 takes the single concurrency slot
+            self.assertEqual(login_order, ["u1@example.com", "u1@example.com", "u2@example.com"])
 
 
 class TestConfigAndMainFlow(unittest.TestCase):
@@ -339,7 +509,7 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
         hidden_el.click.assert_not_called()
         visible_el.click.assert_called_once()
 
-    def test_is_logged_out_false_on_logout_confirm_page(self):
+    def test_is_logged_out_false_on_logout_confirm_page_and_true_when_login_btn_visible(self):
         mock_driver = MagicMock()
         mock_driver.current_url = "https://iiiindia.in/login/logout.php"
         mock_driver.find_elements.return_value = []
@@ -347,6 +517,21 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
 
         mock_driver.current_url = "https://iiiindia.in/login/index.php"
         self.assertTrue(portal.is_logged_out(mock_driver))
+
+        # Public homepage with visible 'Log in' link/button
+        login_link = MagicMock()
+        login_link.is_displayed.return_value = True
+        login_link.is_enabled.return_value = True
+        mock_driver.current_url = "https://iiiindia.in/"
+        mock_driver.find_elements.side_effect = lambda by, sel: [] if sel in ("loginbtn", "username") else [login_link]
+        self.assertTrue(portal.is_logged_out(mock_driver))
+
+    def test_delete_all_sessions_removes_all_user_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "user_a", "Default"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "user_b", "Default"), exist_ok=True)
+            self.assertTrue(portal.delete_all_sessions(sessions_dir=tmp))
+            self.assertEqual(os.listdir(tmp), [])
 
     def test_perform_clean_logout_two_step_continue_post(self):
         state = {"url": "https://iiiindia.in/my", "logged_out": False}
@@ -424,7 +609,7 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
             self.assertEqual(updated["profile"]["exit_type"], "Normal")
             self.assertTrue(updated["profile"]["exited_cleanly"])
 
-    def test_graceful_shutdown_passes_driver_pids_and_calls_kill(self):
+    def test_graceful_shutdown_passes_driver_pids_and_calls_kill_and_deletes_sessions(self):
         mock_driver = MagicMock()
         mock_driver.service.process.pid = 4321
         mock_driver.service.process.poll.return_value = 0
@@ -432,12 +617,14 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
         with (
             patch("subtasks.monitor.perform_clean_logout", return_value=True) as mock_logout,
             patch("subtasks.monitor.kill_session_browsers") as mock_kill,
+            patch("subtasks.monitor.delete_all_sessions") as mock_del_all,
         ):
             monitor.graceful_shutdown(sessions)
 
         mock_logout.assert_called_once_with(mock_driver, timeout=8)
         mock_driver.quit.assert_called_once()
         mock_kill.assert_called_once_with(driver_pids=[4321])
+        mock_del_all.assert_called_once()
         self.assertEqual(sessions, [])
 
     def test_kill_session_browsers_uses_tree_kill_and_literal_indexof(self):
