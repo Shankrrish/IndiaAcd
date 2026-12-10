@@ -40,6 +40,7 @@ DEFAULT_IGNORE_COMPLETION = _as_bool(os.getenv("IGNORE_COMPLETION", "false"), de
 
 BASE_URL = (os.getenv("INDIAACD_BASE_URL", "https://iiiindia.in").strip() or "https://iiiindia.in").rstrip("/")
 LOGIN_URL = f"{BASE_URL}/login/index.php"
+LOGOUT_URL = f"{BASE_URL}/login/logout.php"
 DASHBOARD_URL = f"{BASE_URL}/my"
 
 DEFAULT_PAGE_TIMEOUT = int(os.getenv("DEFAULT_PAGE_TIMEOUT", "30") or "30")

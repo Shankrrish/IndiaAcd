@@ -32,6 +32,7 @@ from .config import (
     DASHBOARD_URL,
     DEFAULT_PAGE_TIMEOUT,
     LOGIN_URL,
+    LOGOUT_URL,
     SCREENSHOTS_DIR,
     SESSIONS_DIR,
 )
@@ -303,10 +304,12 @@ def parse_dashboard_html(html: str) -> dict:
 
 
 def is_logged_out(driver) -> bool:
-    """Return True if the browser is currently on the Moodle login page."""
+    """Return True if the browser is on the Moodle login page (excluding logout.php confirm)."""
     try:
         current_url = (driver.current_url or "").lower()
-        if "/login/" in current_url or "login/index.php" in current_url:
+        if "logout.php" in current_url:
+            return False
+        if "login/index.php" in current_url or current_url.rstrip("/").endswith("/login"):
             return True
         if driver.find_elements(By.ID, "loginbtn") and driver.find_elements(By.ID, "username"):
             return True
@@ -432,46 +435,85 @@ def click_refresh_timer(driver) -> bool:
     return True
 
 
-def perform_clean_logout(driver, timeout: int = 3) -> bool:
-    """Click visible portal LOGOUT (or navigate to logout.php?sesskey=...) so hours commit."""
+def _has_completed_logout(driver) -> bool:
+    """Return True once Moodle has left /my and logout.php after completing logout redirect."""
+    if is_logged_out(driver):
+        return True
+    try:
+        current_url = (driver.current_url or "").lower()
+        if not current_url or current_url.startswith("data:") or "logout.php" in current_url or "/my" in current_url:
+            return False
+        return len(driver.find_elements(By.CSS_SELECTOR, "form[action*='logout.php']")) == 0
+    except Exception:
+        return False
+
+
+def perform_clean_logout(driver, timeout: int = 15) -> bool:
+    """
+    Execute III India Academy's 2-step Moodle logout:
+      1. Click visible LOGOUT link (or navigate to /login/logout.php).
+      2. Wait for the 'Do you really want to log out?' POST form and click Continue.
+      3. Wait until the POST redirect completes on the server so training hours commit.
+    """
     try:
         if is_logged_out(driver):
             return True
 
-        if "/my" not in (driver.current_url or "").lower():
-            driver.get(DASHBOARD_URL)
-
-        logout_xpath = (
-            "//a[contains(@href, 'logout')]"
-            " | //a[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
-            " | //button[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
-        )
-        clicked = safe_click(driver, (By.XPATH, logout_xpath), timeout=timeout, max_retries=1)
-        if not clicked:
-            logout_href = ""
-            for anchor in driver.find_elements(By.XPATH, "//a[contains(@href, 'logout.php')]"):
-                href = (anchor.get_attribute("href") or "").strip()
-                if href:
-                    logout_href = href
-                    break
-            if logout_href:
-                logger.info("[Portal] Navigating directly to Moodle logout URL.")
-                driver.get(logout_href)
-            else:
-                logger.warning("[Portal] LOGOUT button/link not found; skipping wait.")
-                return False
-
         confirm_xpath = (
-            "//button[normalize-space()='Continue' or normalize-space()='Log out']"
+            "//form[contains(@action, 'logout.php')]//button[@type='submit']"
+            " | //form[contains(@action, 'logout.php')]//input[@type='submit']"
+            " | //button[normalize-space()='Continue' or normalize-space()='Log out']"
             " | //input[@type='submit' and (@value='Continue' or @value='Log out')]"
         )
-        if _find_first_visible(driver, (By.XPATH, confirm_xpath)):
-            safe_click(driver, (By.XPATH, confirm_xpath), timeout=timeout, max_retries=1)
 
-        with contextlib.suppress(TimeoutException):
-            WebDriverWait(driver, timeout).until(lambda d: is_logged_out(d))
+        # Step 1: Reach /login/logout.php (or trigger immediate logout if sesskey was present)
+        if "logout.php" not in (driver.current_url or "").lower():
+            logout_xpath = (
+                "//a[contains(@href, 'logout.php')]"
+                " | //a[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
+                " | //button[contains(translate(normalize-space(.), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'LOGOUT')]"
+            )
+            old_body = None
+            with contextlib.suppress(Exception):
+                old_body = driver.find_element(By.TAG_NAME, "body")
+
+            clicked = safe_click(driver, (By.XPATH, logout_xpath), timeout=min(timeout, 6), max_retries=2)
+            if clicked and old_body is not None:
+                with contextlib.suppress(TimeoutException):
+                    WebDriverWait(driver, timeout).until(EC.staleness_of(old_body))
+
+            if not clicked or (
+                "logout.php" not in (driver.current_url or "").lower() and not _has_completed_logout(driver)
+            ):
+                logout_href = LOGOUT_URL
+                for anchor in driver.find_elements(By.CSS_SELECTOR, "a[href*='logout.php']"):
+                    href = (anchor.get_attribute("href") or "").strip()
+                    if href:
+                        logout_href = href
+                        break
+                logger.info("[Portal] Navigating directly to Moodle logout URL: %s", logout_href)
+                driver.get(logout_href)
+
+        # Step 2: Wait for either the Continue confirmation button or completed logout redirect
+        WebDriverWait(driver, timeout).until(
+            lambda d: bool(_find_first_visible(d, (By.XPATH, confirm_xpath))) or _has_completed_logout(d)
+        )
+
+        confirm_btn = _find_first_visible(driver, (By.XPATH, confirm_xpath))
+        if confirm_btn:
+            logger.info("[Portal] Confirming Moodle logout ('Continue' POST)...")
+            clicked_confirm = safe_click(driver, (By.XPATH, confirm_xpath), timeout=min(timeout, 6), max_retries=2)
+            if not clicked_confirm:
+                driver.execute_script(
+                    "const f = document.querySelector(\"form[action*='logout.php']\"); if (f) f.submit();"
+                )
+            with contextlib.suppress(TimeoutException):
+                WebDriverWait(driver, timeout).until(EC.staleness_of(confirm_btn))
+
+        # Step 3: Wait for POST response redirect so server commits training hours before Chrome closes
+        WebDriverWait(driver, timeout).until(_has_completed_logout)
         logger.info("[Portal] Performed clean portal LOGOUT.")
         return True
     except Exception as exc:
-        logger.debug("[Portal] Clean logout note: %s", exc)
+        logger.warning("[Portal] Clean logout did not complete cleanly: %s", exc)
         return False

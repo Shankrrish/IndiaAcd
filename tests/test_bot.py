@@ -339,16 +339,69 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
         hidden_el.click.assert_not_called()
         visible_el.click.assert_called_once()
 
+    def test_is_logged_out_false_on_logout_confirm_page(self):
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://iiiindia.in/login/logout.php"
+        mock_driver.find_elements.return_value = []
+        self.assertFalse(portal.is_logged_out(mock_driver))
+
+        mock_driver.current_url = "https://iiiindia.in/login/index.php"
+        self.assertTrue(portal.is_logged_out(mock_driver))
+
+    def test_perform_clean_logout_two_step_continue_post(self):
+        state = {"url": "https://iiiindia.in/my", "logged_out": False}
+        confirm_btn = MagicMock()
+        confirm_btn.is_displayed.return_value = True
+        confirm_btn.is_enabled.return_value = True
+
+        mock_driver = MagicMock()
+        type(mock_driver).current_url = unittest.mock.PropertyMock(side_effect=lambda: state["url"])
+
+        def fake_safe_click(drv, locator, timeout=6, max_retries=2):
+            xpath = locator[1]
+            if "LOGOUT" in xpath:
+                state["url"] = "https://iiiindia.in/login/logout.php"
+                return True
+            if "Continue" in xpath:
+                state["url"] = "https://iiiindia.in/"
+                state["logged_out"] = True
+                return True
+            return False
+
+        def fake_find_first_visible(drv, locator):
+            if state["url"].endswith("logout.php") and not state["logged_out"]:
+                return confirm_btn
+            return False
+
+        def fake_find_elements(by, sel):
+            if sel in ("loginbtn", "username"):
+                return []
+            return [] if state["logged_out"] else [MagicMock()]
+
+        mock_driver.find_elements.side_effect = fake_find_elements
+
+        with (
+            patch("subtasks.portal.safe_click", side_effect=fake_safe_click) as mock_click,
+            patch("subtasks.portal._find_first_visible", side_effect=fake_find_first_visible),
+            patch("subtasks.portal.EC.staleness_of", return_value=lambda d: True),
+        ):
+            ok = portal.perform_clean_logout(mock_driver, timeout=2)
+
+        self.assertTrue(ok)
+        self.assertEqual(mock_click.call_count, 2)
+        self.assertEqual(state["url"], "https://iiiindia.in/")
+
     def test_perform_clean_logout_navigates_to_sesskey_href_fallback(self):
         anchor = MagicMock()
         anchor.get_attribute.return_value = "https://iiiindia.in/login/logout.php?sesskey=abc123"
+        state = {"url": "https://iiiindia.in/my"}
 
         mock_driver = MagicMock()
-        mock_driver.current_url = "https://iiiindia.in/my"
-        mock_driver.find_elements.return_value = [anchor]
+        type(mock_driver).current_url = unittest.mock.PropertyMock(side_effect=lambda: state["url"])
+        mock_driver.find_elements.side_effect = lambda by, sel: [] if sel in ("loginbtn", "username") else [anchor]
+        mock_driver.get.side_effect = lambda url: state.update({"url": "https://iiiindia.in/login/index.php"})
 
         with (
-            patch("subtasks.portal.is_logged_out", side_effect=[False, True]),
             patch("subtasks.portal.safe_click", return_value=False),
             patch("subtasks.portal._find_first_visible", return_value=False),
         ):
@@ -374,6 +427,7 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
     def test_graceful_shutdown_passes_driver_pids_and_calls_kill(self):
         mock_driver = MagicMock()
         mock_driver.service.process.pid = 4321
+        mock_driver.service.process.poll.return_value = 0
         sessions = [{"driver": mock_driver, "username": "u@example.com"}]
         with (
             patch("subtasks.monitor.perform_clean_logout", return_value=True) as mock_logout,
@@ -381,7 +435,7 @@ class TestPortalVisibilityAndShutdown(unittest.TestCase):
         ):
             monitor.graceful_shutdown(sessions)
 
-        mock_logout.assert_called_once_with(mock_driver, timeout=2)
+        mock_logout.assert_called_once_with(mock_driver, timeout=8)
         mock_driver.quit.assert_called_once()
         mock_kill.assert_called_once_with(driver_pids=[4321])
         self.assertEqual(sessions, [])

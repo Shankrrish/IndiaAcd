@@ -48,8 +48,14 @@ def _safe_quit(driver) -> None:
         return
     with contextlib.suppress(ValueError):
         _OPEN_DRIVERS.remove(driver)
+    proc = getattr(getattr(driver, "service", None), "process", None)
+    raw_pid = getattr(proc, "pid", None)
+    pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 0 else None
     with contextlib.suppress(Exception):
         driver.quit()
+    with contextlib.suppress(Exception):
+        if pid is not None and proc is not None and proc.poll() is None:
+            kill_session_browsers(driver_pids=[pid])
 
 
 def _handle_failure(
@@ -359,7 +365,7 @@ def graceful_shutdown(active_sessions: list) -> None:
             if proc is not None and getattr(proc, "pid", None):
                 driver_pids.append(int(proc.pid))
         with contextlib.suppress(Exception, KeyboardInterrupt):
-            perform_clean_logout(drv, timeout=2)
+            perform_clean_logout(drv, timeout=8)
         with contextlib.suppress(Exception, KeyboardInterrupt):
             _safe_quit(drv)
 
