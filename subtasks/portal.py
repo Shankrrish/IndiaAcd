@@ -29,6 +29,8 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from .config import (
+    BASE_DIR,
+    CHROMEDRIVER_PATH,
     DASHBOARD_URL,
     DEFAULT_PAGE_TIMEOUT,
     LOGIN_URL,
@@ -176,6 +178,19 @@ def kill_session_browsers(sessions_dir: str | None = None, driver_pids: list[int
         )
 
 
+def _resolve_local_chromedriver() -> str | None:
+    """Return an explicit local chromedriver.exe path if configured or placed in BASE_DIR."""
+    candidates = [
+        CHROMEDRIVER_PATH,
+        os.path.join(BASE_DIR, "chromedriver.exe"),
+        os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "chromedriver.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
 def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
     """Launch Chrome with an isolated per-user profile and headless-safe viewport."""
     options = Options()
@@ -200,11 +215,29 @@ def create_driver(username: str, headless: bool = False) -> webdriver.Chrome:
     _clear_crash_restore_flag(session_dir)
     options.add_argument(f"user-data-dir={session_dir}")
 
-    service = ChromeService()
-    if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
-        service.creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
+    def _new_service(executable_path: str | None = None) -> ChromeService:
+        svc = ChromeService(executable_path=executable_path) if executable_path else ChromeService()
+        if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            svc.creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
+        return svc
 
-    driver = webdriver.Chrome(service=service, options=options)
+    explicit_driver = CHROMEDRIVER_PATH if CHROMEDRIVER_PATH and os.path.isfile(CHROMEDRIVER_PATH) else None
+    if explicit_driver:
+        driver = webdriver.Chrome(service=_new_service(explicit_driver), options=options)
+    else:
+        try:
+            driver = webdriver.Chrome(service=_new_service(), options=options)
+        except Exception as sm_exc:
+            fallback_driver = _resolve_local_chromedriver()
+            if not fallback_driver:
+                raise
+            logger.warning(
+                "[Portal] Selenium Manager failed (%s); falling back to local chromedriver: %s",
+                sm_exc,
+                fallback_driver,
+            )
+            driver = webdriver.Chrome(service=_new_service(fallback_driver), options=options)
+
     driver.set_page_load_timeout(DEFAULT_PAGE_TIMEOUT)
     return driver
 

@@ -35,6 +35,7 @@ def _as_bool(value: str, default: bool = False) -> bool:
 
 
 DEFAULT_EXCEL_PATH = os.getenv("EXCEL_INPUT_PATH", "").strip() or os.path.join(BASE_DIR, "UserInput.xlsx")
+CHROMEDRIVER_PATH = os.getenv("CHROMEDRIVER_PATH", "").strip()
 DEFAULT_HEADLESS = os.getenv("MODE", "visible").strip().lower() in ("background", "headless", "true", "1")
 DEFAULT_IGNORE_COMPLETION = _as_bool(os.getenv("IGNORE_COMPLETION", "false"), default=False)
 

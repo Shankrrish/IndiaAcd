@@ -22,5 +22,6 @@ MAX_CONCURRENT_SESSIONS=10
 # Portal URL
 INDIAACD_BASE_URL=https://iiiindia.in
 
-# Optional Excel path override (leave blank to use UserInput.xlsx in the app folder)
+# Optional Excel path & ChromeDriver overrides (leave blank for defaults)
 EXCEL_INPUT_PATH=
+CHROMEDRIVER_PATH=
